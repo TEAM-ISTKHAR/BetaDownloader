@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from beta.bot import DownloaderBot, get_link, is_member
 from beta.config import Config
 from beta.main import create_app
-from beta.media import MediaError, normalize, OpenGraph, extract_audio, run_process
+from beta.media import MediaError, normalize, OpenGraph, pinterest_video, extract_audio, run_process
 from beta.security import check_url, public_ip, SafeProxy
 
 KEY = "local-test-secret-012345678901234"
@@ -75,6 +75,25 @@ class SecurityTests(unittest.TestCase):
 
 
 class MediaTests(unittest.TestCase):
+    def test_pinterest_direct_video_and_creator(self):
+        page = OpenGraph()
+        data = {"other": {"id": "222", "videos": {"video_list": {"V": {"url": "https://v.pinimg.com/other.mp4"}}}},
+                "pin": {"id": "12345", "pinner": {"full_name": "Example creator"}, "videos": {"video_list": {
+                    "V": {"url": "https://v.pinimg.com/public.mp4", "height": 720}}}}}
+        page.feed('<link rel="canonical" href="https://www.pinterest.com/pin/12345/"><script type="application/json">' + json.dumps(data) + '</script>')
+        item, seen = pinterest_video(page, "https://pin.it/example", 1024**2)
+        self.assertTrue(seen)
+        self.assertEqual(item["url"], "https://v.pinimg.com/public.mp4")
+        self.assertEqual(item["creator"], "Example creator")
+        self.assertIsNone(pinterest_video(page, "https://www.pinterest.com/pin/999/", 1024**2)[0])
+
+    def test_pinterest_silent_video_is_not_image(self):
+        items = normalize({"uploader": "Creator", "formats": [
+            {"ext": "jpg", "url": "https://i.pinimg.com/a.jpg"},
+            {"ext": "mp4", "url": "https://v.pinimg.com/a.mp4", "vcodec": "h264", "acodec": "none"}]}, 1024**2, "pinterest")
+        self.assertEqual(items[0]["type"], "video")
+        self.assertFalse(items[0]["audio_available"])
+        self.assertEqual(items[0]["creator"], "Creator")
     def test_normalize(self):
         info = {"title": "Caption", "entries": [
             {"formats": [{"ext": "mp4", "url": VIDEO["url"], "vcodec": "h264", "acodec": "aac", "height": 720},
@@ -124,6 +143,38 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def update(text):
         return {"message": {"chat": {"type": "private", "id": 100}, "from": {"id": 100}, "text": text}}
+
+    async def test_personal_welcome_and_language(self):
+        tg = FakeTG()
+        bot = DownloaderBot(CFG, FakeMedia(), tg)
+        update = self.update("/start")
+        update["message"]["from"]["first_name"] = "Alex"
+        await bot.handle(update)
+        self.assertIn("Alex", tg.sent[-1][1])
+        await bot.handle({"callback_query": {"id": "1", "data": "lang:hi", "from": {"id": 100}, "message": {"chat": {"type": "private", "id": 100}}}})
+        await bot.handle(update)
+        self.assertIn("नमस्ते Alex", tg.sent[-1][1])
+
+    async def test_media_shared_only_after_confirmation(self):
+        tg, media = FakeTG(True), FakeMedia()
+        bot = DownloaderBot(Config(api_key=KEY, logger_id=123), media, tg)
+        await bot.handle(self.update(URL))
+        self.assertEqual(len(tg.uploaded), 1)
+        self.assertIn("Connected", tg.uploaded[0][2])
+        key = tg.uploaded[0][3]["inline_keyboard"][-1][0]["callback_data"]
+        self.assertTrue(key.startswith("share:"))
+        self.assertFalse(any(m == "copyMessage" for m, _ in tg.methods))
+        def click(data, user=100):
+            return {"callback_query": {"id": "2", "data": data, "from": {"id": user}, "message": {"chat": {"type": "private", "id": user}}}}
+        await bot.handle(click(key))
+        self.assertFalse(any(m == "copyMessage" for m, _ in tg.methods))
+        confirm = tg.sent[-1][2]["inline_keyboard"][0][0]["callback_data"]
+        await bot.handle(click(confirm, 101))
+        self.assertFalse(any(m == "copyMessage" for m, _ in tg.methods))
+        await bot.handle(click(confirm))
+        copies = [p for m, p in tg.methods if m == "copyMessage"]
+        self.assertEqual(len(copies), 1)
+        self.assertEqual(copies[0]["chat_id"], 123)
 
     async def test_owner_dm_activity_metadata(self):
         tg, media = FakeTG(True), FakeMedia()
