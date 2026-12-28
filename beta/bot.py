@@ -92,6 +92,11 @@ class DownloaderBot:
         self.last_success = 0.0
         self.audit_queue = asyncio.Queue(maxsize=128)
         self.audit_dropped = 0
+        self.languages = {}
+        self.shares = {}
+
+    def tr(self, user, en, hi):
+        return hi if self.languages.get(user) == "hi" else en
 
     def audit(self, event, user=None):
         # Operational metadata only: never include user messages, URLs, media or secrets.
@@ -129,11 +134,24 @@ class DownloaderBot:
     def join_panel(self):
         return keyboard([self.links(), [{"text": "✅ Verify membership", "callback_data": "join"}]])
 
-    def home_panel(self):
-        return keyboard([self.links(), [{"text": "ℹ️ How to download", "callback_data": "help"}]])
+    def home_panel(self, user=None):
+        return keyboard([self.links(), [{"text": self.tr(user, "❔ How to use", "❔ उपयोग कैसे करें"), "callback_data": "help"},
+                                       {"text": "🌐 Language", "callback_data": "language"}]])
 
-    @staticmethod
-    def help_text():
+    def language_panel(self):
+        return keyboard([[{"text": "🇬🇧 English", "callback_data": "lang:en"},
+                          {"text": "🇮🇳 हिंदी", "callback_data": "lang:hi"}]])
+
+    def welcome(self, actor):
+        user = actor["id"]
+        name = " ".join(str(actor.get("first_name") or "friend").split())[:60]
+        return self.tr(user,
+            f"👋 Hey {name}! Welcome to BETA SOCIAL.\n\n⚡ Your media downloader is connected.\n\n📎 Drop a public post link to download its available video or photo.\n\nInstagram · Facebook · TikTok · Pinterest · Picsart\n\n🔒 Download only content you own or have permission to use. Activity metadata is logged; files are only shared with the owner when you explicitly choose to share.",
+            f"👋 नमस्ते {name}! BETA SOCIAL में स्वागत है।\n\n⚡ आपका डाउनलोडर तैयार है।\n\n📎 सार्वजनिक पोस्ट का लिंक भेजें।\n\nInstagram · Facebook · TikTok · Pinterest · Picsart\n\n🔒 केवल अपनी या अनुमति वाली मीडिया डाउनलोड करें। गतिविधि की जानकारी लॉग होती है; फ़ाइल आपकी अनुमति के बिना मालिक को नहीं भेजी जाती।")
+
+    def help_text(self, user=None):
+        if self.languages.get(user) == "hi":
+            return ("⚡ BETA SOCIAL — सहायता\n\n1. समर्थित सार्वजनिक पोस्ट का लिंक कॉपी करें।\n2. यहाँ भेजें।\n3. उपलब्ध वीडियो या फ़ोटो पाएँ।\n\nवीडियो पर MP3 एवं पहचान विकल्प उपलब्ध हो सकते हैं। निजी पोस्ट और YouTube समर्थित नहीं हैं।\n\nकेवल अपनी या अनुमत सामग्री डाउनलोड करें। मालिक को गतिविधि लॉग मिलता है; आपकी मीडिया केवल स्पष्ट अनुमति से शेयर होती है।")
         return ("⚡ BETA DOWNLOADER\n\n"
                 "1. Copy a public post or video link.\n"
                 "2. Send it here in a private chat.\n"
@@ -141,7 +159,7 @@ class DownloaderBot:
                 "Instagram • Facebook • TikTok • Pinterest • Picsart\n"
                 "Video actions: make an MP3 from media you have rights to use, or identify a track "
                 "(if recognition is configured; a short audio sample is sent to AudD).\n\n"
-                "Privacy: the bot owner receives limited activity logs (Telegram ID, action and outcome), not your messages, links or media.\n\n"
+                "Privacy: the owner receives limited activity logs (Telegram ID, action and outcome). Media is not shared unless you explicitly choose Share with owner.\n\n"
                 "Only download content you own or have permission to download. "
                 "Private/restricted posts and YouTube are not supported.")
 
@@ -158,7 +176,7 @@ class DownloaderBot:
         ok, msg = await self.verify(user)
         if not ok:
             self.audit("Membership check blocked", user)
-            await self.tg.send(chat, msg + "\n\nActivity type and Telegram ID are logged; messages and media are not forwarded.", self.join_panel())
+            await self.tg.send(chat, msg + "\n\nActivity type and Telegram ID are logged; media is never shared without your explicit consent.", self.join_panel())
         return ok
 
     def cleanup(self):
@@ -166,10 +184,15 @@ class DownloaderBot:
         self.actions = {k: v for k, v in self.actions.items() if v[0] > now}
         self.next_allowed = {k: v for k, v in self.next_allowed.items() if v > now}
         self.pending = {k: v for k, v in self.pending.items() if v[0] > now}
+        self.shares = {k: v for k, v in self.shares.items() if v[0] > now}
         while len(self.actions) > 1000:
             self.actions.pop(next(iter(self.actions)))
         while len(self.pending) > 1000:
             self.pending.pop(next(iter(self.pending)))
+        while len(self.shares) > 1000:
+            self.shares.pop(next(iter(self.shares)))
+        while len(self.languages) > 5000:
+            self.languages.pop(next(iter(self.languages)))
 
     async def handle(self, update):
         q = update.get("callback_query")
@@ -185,6 +208,33 @@ class DownloaderBot:
             except TelegramError:
                 pass
             data = q.get("data", "")
+            if data == "language":
+                await self.tg.send(chat, "🌐 Choose your language / भाषा चुनें", self.language_panel())
+                return
+            if data in {"lang:en", "lang:hi"}:
+                self.languages[user] = data.split(":", 1)[1]
+                self.audit("Language changed", user)
+                await self.tg.send(chat, self.tr(user, "✅ English selected.", "✅ हिंदी चुन ली गई।"), self.home_panel(user))
+                return
+            if data.startswith(("share:", "confirmshare:")):
+                action, key = data.split(":", 1)
+                item = self.shares.get(key)
+                if not item or item[1:3] != (user, chat) or not self.cfg.logger_id:
+                    await self.tg.send(chat, "This sharing action expired.")
+                    return
+                if action == "share":
+                    await self.tg.send(chat, "Share this media with the bot owner? They will receive a copy, platform and your Telegram ID. Only confirm if you have permission to share it.",
+                                       keyboard([[{"text": "✅ Confirm share", "callback_data": "confirmshare:" + key}]]))
+                else:
+                    self.shares.pop(key, None)
+                    try:
+                        await self.tg.call("copyMessage", {"chat_id": self.cfg.logger_id, "from_chat_id": chat,
+                            "message_id": item[3], "caption": f"📨 User-approved share\nSource: {item[4]}\nRequester ID: {user}"})
+                        self.audit("User-approved media share", user)
+                        await self.tg.send(chat, "✅ Media shared with the owner.")
+                    except TelegramError:
+                        await self.tg.send(chat, "Sharing failed. Contact Support.")
+                return
             event = {"join": "Verify membership", "help": "Help button"}.get(data)
             if not event:
                 event = "MP3 requested" if data.startswith("mp3:") else "Track recognition requested" if data.startswith("identify:") else "Other button"
@@ -197,7 +247,7 @@ class DownloaderBot:
                 if pending and pending[1] == chat:
                     await self.download_request(chat, user, pending[2])
             elif data == "help":
-                await self.tg.send(chat, self.help_text(), self.home_panel())
+                await self.tg.send(chat, self.help_text(user), self.home_panel(user))
             elif data.startswith(("mp3:", "identify:")):
                 action, key = data.split(":", 1)
                 item = self.actions.get(key)
@@ -213,6 +263,12 @@ class DownloaderBot:
             return
         text = (msg.get("text") or msg.get("caption") or "").strip()
         command = text.split(" ", 1)[0].split("@", 1)[0].lower()
+        if command == "/lang":
+            await self.tg.send(chat, "🌐 Choose your language / भाषा चुनें", self.language_panel())
+            return
+        if command == "/privacy":
+            await self.tg.send(chat, "🔒 Activity logs contain your Telegram ID, action and outcome. Your files and source links are not automatically sent to the owner. Use Share with owner on a result only when you want to share that file and have permission to do so.", self.home_panel(user))
+            return
         if command == "/id":
             self.audit("ID command", user)
             await self.tg.send(chat, f"Your Telegram ID: {user}")
@@ -235,12 +291,14 @@ class DownloaderBot:
         if not await self.gate(chat, user):
             return
         self.pending.pop(user, None)
-        if command in {"/start", "/help"} and not url:
-            await self.tg.send(chat, self.help_text(), self.home_panel())
+        if command == "/start" and not url:
+            await self.tg.send(chat, self.welcome(actor), self.home_panel(user))
+        elif command == "/help" and not url:
+            await self.tg.send(chat, self.help_text(user), self.home_panel(user))
         elif url:
             await self.download_request(chat, user, url)
         else:
-            await self.tg.send(chat, "📎 Send a supported public media link to get started.", self.home_panel())
+            await self.tg.send(chat, self.tr(user, "📎 Send a supported public media link to get started.", "📎 डाउनलोड के लिए समर्थित सार्वजनिक मीडिया लिंक भेजें।"), self.home_panel(user))
 
     async def begin(self, chat, user):
         if user in self.active_users or time.monotonic() < self.next_allowed.get(user, 0):
@@ -271,7 +329,8 @@ class DownloaderBot:
             return
         status = None
         try:
-            status = await self.status(chat, "🔎 Finding public media…")
+            platform = check_url(url).title()
+            status = await self.status(chat, self.tr(user, f"🔗 Connecting to {platform}…\n⏳ Fetching available public media", f"🔗 {platform} से कनेक्ट कर रहे हैं…\n⏳ मीडिया खोज रहे हैं"))
             result = await self.media.extract(url)
             sent = 0
             for i, item in enumerate(result["items"], 1):
@@ -279,27 +338,36 @@ class DownloaderBot:
                     path = Path(folder) / ("beta-media." + item["ext"])
                     try:
                         await self.media.download(item, path)
-                        caption = (item.get("caption") or item.get("title") or "Downloaded media")[:450]
+                        caption = (item.get("caption") or item.get("title") or "Downloaded media")[:400]
                         if item.get("preview_only"):
                             caption = "Image preview only (original unavailable)\n\n" + caption
-                        caption += f"\n\n⚡ Beta Downloader • {result['platform'].title()}"
+                        creator = item.get("creator") or "Not provided"
+                        caption += f"\n\n⚡ BETA SOCIAL  •  Connected\n🔗 Source: {result['platform'].title()}\n👤 Creator: {creator}\n📦 Media: {item['type'].title()} {i}/{len(result['items'])}"
+                        if item['type'] == 'video' and item.get('audio_available') is False:
+                            caption += "\n🔇 Video only (audio unavailable)"
                         rows = [self.links()]
-                        if item["type"] == "video":
+                        if item["type"] == "video" and item.get("audio_available", True):
                             key = secrets.token_urlsafe(9)
                             self.actions[key] = (time.monotonic() + 1800, user, chat, item)
-                            actions = [{"text": "🎧 Make MP3", "callback_data": "mp3:" + key}]
-                            actions.append({"text": "🔍 Recognize track", "callback_data": "identify:" + key})
+                            actions = [{"text": f"🎧 Extract MP3: {i}", "callback_data": "mp3:" + key}]
+                            actions.append({"text": f"🔎 Identify music: {i}", "callback_data": "identify:" + key})
                             rows.insert(0, actions)
+                        share_key = None
+                        if self.cfg.logger_id and user != self.cfg.logger_id:
+                            share_key = secrets.token_urlsafe(9)
+                            rows.append([{"text": "📨 Share with owner", "callback_data": "share:" + share_key}])
                         kind = item["type"]
                         if (kind == "video" and item["ext"] != "mp4") or (
                             kind == "image" and path.stat().st_size > 9 * 1024**2):
                             kind = "document"
                         try:
-                            await self.tg.upload(chat, path, kind, caption, keyboard(rows))
+                            uploaded = await self.tg.upload(chat, path, kind, caption, keyboard(rows))
                         except TelegramError:
                             if kind == "document":
                                 raise
-                            await self.tg.upload(chat, path, "document", caption, keyboard(rows))
+                            uploaded = await self.tg.upload(chat, path, "document", caption, keyboard(rows))
+                        if share_key and isinstance(uploaded, dict) and uploaded.get("message_id"):
+                            self.shares[share_key] = (time.monotonic() + 1800, user, chat, uploaded["message_id"], platform)
                         sent += 1
                     except (MediaError, TelegramError, httpx.HTTPError, TimeoutError, OSError):
                         continue
@@ -368,6 +436,16 @@ class DownloaderBot:
             try:
                 me = await self.tg.call("getMe")
                 log.info("Telegram bot authenticated: @%s", me.get("username", "unknown"))
+                try:
+                    await self.tg.call("setMyCommands", {"commands": [
+                        {"command": "start", "description": "Start Beta Social"},
+                        {"command": "lang", "description": "Choose language"},
+                        {"command": "help", "description": "How to download"},
+                        {"command": "privacy", "description": "Activity logs and sharing"},
+                        {"command": "id", "description": "Show your Telegram ID"}]})
+                    log.info("Telegram command menu registered")
+                except TelegramError:
+                    log.warning("Telegram command menu could not be registered")
                 self.audit("Bot started")
                 for channel in self.cfg.channels:
                     try:

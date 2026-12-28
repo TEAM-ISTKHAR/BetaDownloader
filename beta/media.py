@@ -6,7 +6,7 @@ import sys
 import re
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 import httpx
 from .security import check_url
 
@@ -56,7 +56,20 @@ def accepted_url(url):
         return False
 
 
-def normalize(info, max_bytes):
+def creator_name(*sources):
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in ("uploader", "channel", "creator", "author", "pinner", "owner", "uploader_id"):
+            name = source.get(key)
+            if isinstance(name, dict):
+                name = name.get("full_name") or name.get("name") or name.get("username")
+            if isinstance(name, str) and name.strip():
+                return " ".join(name.split())[:120]
+    return ""
+
+
+def normalize(info, max_bytes, platform=None):
     """Return only directly usable HTTPS video/image files, not manifests or DRM."""
     entries = info.get("entries")
     if entries is None:
@@ -72,7 +85,7 @@ def normalize(info, max_bytes):
             if protocol != "https" or not accepted_url(f.get("url")) or f.get("has_drm"):
                 continue
             if ext in VIDEO:
-                if f.get("vcodec") == "none" or f.get("acodec") == "none":
+                if f.get("vcodec") == "none" or (f.get("acodec") == "none" and platform != "pinterest"):
                     continue
                 kind = "video"
             elif ext in IMAGE:
@@ -88,14 +101,16 @@ def normalize(info, max_bytes):
                 "height": f.get("height") or 0,
                 "headers": safe_headers({**e, "http_headers": {**(e.get("http_headers") or {}), **(f.get("http_headers") or {})}}),
                 "preview_only": False,
+                "audio_available": f.get("acodec") != "none" if kind == "video" else False,
             })
         if not choices:
             continue
-        choices.sort(key=lambda x: (x["ext"] == "mp4", min(1080, x["height"])), reverse=True)
+        choices.sort(key=lambda x: (x["type"] == "video", x["audio_available"], x["ext"] == "mp4", min(1080, x["height"])), reverse=True)
         item = choices[0]
         item["title"] = str(e.get("title") or info.get("title") or "")[:300]
         item["caption"] = str(e.get("description") or info.get("description") or item["title"])[:1000]
         item["thumbnail"] = e.get("thumbnail") if accepted_url(e.get("thumbnail")) else None
+        item["creator"] = creator_name(e, info)
         if not any(i["url"] == item["url"] for i in out):
             out.append(item)
     return out
@@ -105,13 +120,88 @@ class OpenGraph(HTMLParser):
     def __init__(self):
         super().__init__()
         self.meta = {}
+        self.canonical = ""
+        self.scripts = []
+        self._script = None
 
     def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "link" and a.get("rel", "").lower() == "canonical":
+            self.canonical = a.get("href", "")
+        if tag == "script" and (a.get("type") in {"application/json", "application/ld+json"} or a.get("id") in {"__PWS_DATA__", "__NEXT_DATA__"}):
+            self._script = []
         if tag == "meta":
-            a = dict(attrs)
             name = a.get("property") or a.get("name")
             if name and a.get("content"):
                 self.meta.setdefault(name.lower(), a["content"])
+
+    def handle_data(self, data):
+        if self._script is not None:
+            self._script.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "script" and self._script is not None:
+            try:
+                self.scripts.append(json.loads("".join(self._script)))
+            except (ValueError, RecursionError):
+                pass
+            self._script = None
+
+
+def pinterest_video(page, url, max_bytes):
+    """Find direct public MP4s for the requested pin, never unrelated recommended pins."""
+    pin_id = None
+    for candidate in (url, page.canonical, page.meta.get("og:url", "")):
+        if accepted_url(candidate):
+            match = re.search(r"/pin/(?:[^/]*--)?(\d+)(?:/|$)", urlsplit(candidate).path)
+            if match:
+                pin_id = match.group(1)
+                break
+    if not pin_id:
+        return None, False
+    stack = list(page.scripts)
+    seen_video = False
+    for _ in range(30000):
+        if not stack:
+            break
+        obj = stack.pop()
+        if isinstance(obj, list):
+            stack.extend(obj)
+            continue
+        if not isinstance(obj, dict):
+            continue
+        matching = str(obj.get("id") or obj.get("pin_id") or "") == pin_id
+        if matching:
+            videos = obj.get("videos") or obj.get("video")
+            if videos:
+                seen_video = True
+            if isinstance(videos, dict):
+                video_list = videos.get("video_list") or videos.get("videoList") or videos
+                entries = video_list.values() if isinstance(video_list, dict) else video_list if isinstance(video_list, list) else []
+                choices = []
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    link = entry.get("url") or entry.get("contentUrl")
+                    if not accepted_url(link) or not urlsplit(link).path.lower().endswith(".mp4"):
+                        continue
+                    try:
+                        size = int(entry.get("filesize") or entry.get("size") or 0)
+                        height = min(1080, int(entry.get("height") or 0))
+                    except (TypeError, ValueError):
+                        continue
+                    if size > max_bytes:
+                        continue
+                    choices.append((height, link))
+                if choices:
+                    _, link = max(choices)
+                    return {"url": link, "type": "video", "ext": "mp4", "quality": "original",
+                            "title": str(obj.get("title") or page.meta.get("og:title", ""))[:300],
+                            "caption": str(obj.get("description") or page.meta.get("og:description", ""))[:1000],
+                            "creator": creator_name(obj), "audio_available": True,
+                            "thumbnail": None, "headers": {"Referer": url}, "preview_only": False}, True
+        stack.extend(obj.values())
+    return None, seen_video
 
 
 class MediaService:
@@ -166,21 +256,29 @@ class MediaService:
         raise MediaError("Too many redirects.")
 
     async def og(self, url, platform):
-        html = await self._get(url, allowed_types=("text/html",))
+        html = await self._get(url, max_bytes=6*1024**2 if platform == "pinterest" else 2*1024**2, allowed_types=("text/html",))
         p = OpenGraph()
         p.feed(html.decode("utf-8", "replace"))
         m = p.meta
         video = m.get("og:video:secure_url") or m.get("og:video:url") or m.get("og:video")
         pic = m.get("og:image:secure_url") or m.get("og:image")
+        pin_item, pin_video = pinterest_video(p, url, self.max_bytes) if platform == "pinterest" else (None, False)
+        if pin_item:
+            pin_item["thumbnail"] = pic if accepted_url(pic) else None
+            return [pin_item]
         # Embedded players aren't direct video files. Image metadata is explicitly a preview.
         if accepted_url(video) and (m.get("og:video:type") == "video/mp4" or ".mp4" in video.split("?")[0]):
             link, kind, ext, preview = video, "video", "mp4", False
+        elif pin_video or m.get("og:type", "").startswith("video") or video:
+            raise MediaError("This video is not available as a public MP4.")
         elif accepted_url(pic) and platform in {"instagram", "pinterest", "picsart", "facebook", "tiktok"}:
             link, kind, ext, preview = pic, "image", "jpg", True
         else:
             raise MediaError("No publicly downloadable media found.")
         return [{"url": link, "type": kind, "ext": ext, "quality": "preview" if preview else "original",
                  "title": m.get("og:title", "")[:300], "caption": m.get("og:description", "")[:1000],
+                 "creator": m.get("article:author", "")[:120] if not m.get("article:author", "").startswith("http") else "",
+                 "audio_available": kind == "video",
                  "thumbnail": pic if accepted_url(pic) else None, "headers": {"Referer": url},
                  "preview_only": preview}]
 
@@ -201,7 +299,7 @@ class MediaService:
                     "--dump-single-json", "--skip-download", "--playlist-end", str(MAX_ITEMS),
                     "--socket-timeout", "10", "--retries", "0", "--extractor-retries", "0",
                     "--", url, timeout=40, env=env)
-                items = normalize(json.loads(raw), self.max_bytes)
+                items = normalize(json.loads(raw), self.max_bytes, platform=platform)
             except (MediaError, ValueError, OSError, TimeoutError):
                 pass
             if not items:
