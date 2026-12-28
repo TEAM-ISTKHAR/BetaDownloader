@@ -1,0 +1,179 @@
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+from fastapi.testclient import TestClient
+
+from beta.bot import DownloaderBot, get_link, is_member
+from beta.config import Config
+from beta.main import create_app
+from beta.media import MediaError, normalize, OpenGraph, extract_audio, run_process
+from beta.security import check_url, public_ip, SafeProxy
+
+KEY = "local-test-secret-012345678901234"
+CFG = Config(api_key=KEY)
+URL = "https://www.instagram.com/reel/example/"
+VIDEO = {"type": "video", "ext": "mp4", "url": "https://video.cdninstagram.com/clip.mp4", "headers": {}, "caption": "A test video", "preview_only": False}
+
+
+class FakeMedia:
+    def __init__(self):
+        self.extract = AsyncMock(return_value={"success": True, "platform": "instagram", "items": [VIDEO.copy()]})
+        self.close = AsyncMock()
+        self.download = AsyncMock(side_effect=self.write)
+
+    async def write(self, item, path):
+        path.write_bytes(b"test fixture")
+
+
+class FakeTG:
+    def __init__(self, membership=True):
+        self.membership = membership
+        self.sent, self.uploaded, self.methods = [], [], []
+
+    async def call(self, method, params):
+        self.methods.append((method, params))
+        if method == "getChatMember":
+            return {"status": "member" if self.membership else "left"}
+        return True
+
+    async def send(self, chat, text, keyboard=None):
+        self.sent.append((chat, text, keyboard))
+        return {"message_id": 12}
+
+    async def upload(self, chat, path, kind, caption, keyboard=None):
+        self.uploaded.append((chat, kind, caption, keyboard))
+        return {"message_id": 13}
+
+
+class SecurityTests(unittest.TestCase):
+    def test_platforms(self):
+        for url, platform in [(URL, "instagram"), ("https://fb.watch/test", "facebook"),
+                              ("https://vm.tiktok.com/test", "tiktok"), ("https://pin.it/test", "pinterest"),
+                              ("https://picsart.com/i/example", "picsart")]:
+            self.assertEqual(check_url(url), platform)
+
+    def test_rejects(self):
+        for url in ["https://youtube.com/watch?v=123", "http://instagram.com/", "https://instagram.com.evil.com/",
+                    "https://instagram.com@127.0.0.1/", "https://instagram.com:123/", "https://127.0.0.1/",
+                    "https://instagram.com\\@evil.com/", "https://instagram.com/\n"]:
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                check_url(url)
+
+    def test_ip(self):
+        for ip in ["127.0.0.1", "169.254.169.254", "192.168.1.1", "10.0.0.1", "100.64.0.1",
+                   "::1", "::ffff:127.0.0.1", "224.0.0.1"]:
+            self.assertFalse(public_ip(ip))
+        self.assertTrue(public_ip("8.8.8.8"))
+
+    def test_parser(self):
+        self.assertEqual(get_link("Look " + URL), URL)
+        self.assertFalse(is_member({"status": "left"}))
+        self.assertTrue(is_member({"status": "restricted", "is_member": True}))
+
+
+class MediaTests(unittest.TestCase):
+    def test_normalize(self):
+        info = {"title": "Caption", "entries": [
+            {"formats": [{"ext": "mp4", "url": VIDEO["url"], "vcodec": "h264", "acodec": "aac", "height": 720},
+                         {"ext": "mp4", "url": "https://example.com/file", "height": 1080},
+                         {"ext": "mp4", "url": VIDEO["url"]+"?drm=1", "has_drm": True}]},
+            {"ext": "jpg", "url": "https://i.pinimg.com/a.jpg"}]}
+        items = normalize(info, 1024**2)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["height"], 720)
+        self.assertEqual(items[1]["type"], "image")
+
+    def test_no_audio_only_or_hls(self):
+        self.assertEqual(normalize({"formats": [{"ext": "mp4", "url": VIDEO["url"], "acodec": "none"},
+                        {"ext": "mp4", "url": VIDEO["url"], "protocol": "m3u8_native"}]}, 1024), [])
+
+    def test_headers(self):
+        info = {"ext": "mp4", "url": VIDEO["url"], "http_headers": {"Cookie": "secret", "Referer": URL}}
+        self.assertEqual(normalize(info, 100000)[0]["headers"], {"Referer": URL})
+
+    def test_og_parser(self):
+        p = OpenGraph()
+        p.feed('<meta property="og:image" content="https://i.pinimg.com/a.jpg">')
+        self.assertEqual(p.meta["og:image"], "https://i.pinimg.com/a.jpg")
+
+
+class APITests(unittest.TestCase):
+    def test_api(self):
+        media = FakeMedia()
+        with TestClient(create_app(CFG, media)) as client:
+            self.assertEqual(client.get("/health").json()["status"], "ok")
+            self.assertEqual(client.get("/api/download", params={"url": URL}).status_code, 401)
+            hdr = {"X-API-Key": KEY}
+            self.assertEqual(client.get("/api/download", params={"url": "https://youtube.com/watch?v=1"}, headers=hdr).status_code, 400)
+            self.assertEqual(client.get("/api/download", params={"url": URL}, headers=hdr).json()["platform"], "instagram")
+            self.assertEqual(client.post("/api/download", json={"url": URL}, headers=hdr).status_code, 200)
+            media.extract.side_effect = MediaError("Unavailable")
+            self.assertEqual(client.post("/api/download", json={"url": URL}, headers=hdr).status_code, 422)
+
+    def test_rate_limit(self):
+        with TestClient(create_app(CFG, FakeMedia())) as client:
+            for _ in range(30):
+                self.assertEqual(client.post("/api/download", json={"url": URL}, headers={"X-API-Key": KEY}).status_code, 200)
+            self.assertEqual(client.get("/api/download", params={"url": URL}, headers={"X-API-Key": KEY}).status_code, 429)
+
+
+class BotTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def update(text):
+        return {"message": {"chat": {"type": "private", "id": 100}, "from": {"id": 100}, "text": text}}
+
+    async def test_require_both_channels(self):
+        tg, media = FakeTG(False), FakeMedia()
+        bot = DownloaderBot(CFG, media, tg)
+        await bot.handle(self.update(URL))
+        media.extract.assert_not_awaited()
+        self.assertIn("Verify membership", tg.sent[-1][2]["inline_keyboard"][1][0]["text"])
+        self.assertEqual([p["chat_id"] for m, p in tg.methods if m == "getChatMember"], CFG.channels)
+        tg.membership = True
+        await bot.handle({"callback_query": {"id": "1", "data": "join", "from": {"id": 100},
+                                              "message": {"chat": {"type": "private", "id": 100}}}})
+        media.extract.assert_awaited_once_with(URL)
+        self.assertEqual(tg.uploaded[0][1], "video")
+        self.assertIn("mp3:", tg.uploaded[0][3]["inline_keyboard"][0][0]["callback_data"])
+
+    async def test_check_fails_closed(self):
+        tg, media = FakeTG(True), FakeMedia()
+        tg.call = AsyncMock(side_effect=RuntimeError("network"))
+        bot = DownloaderBot(CFG, media, tg)
+        await bot.handle(self.update(URL))
+        media.extract.assert_not_awaited()
+        self.assertIn("could not be checked", tg.sent[-1][1])
+
+    async def test_audio_callback_is_bound_to_user(self):
+        tg, media = FakeTG(True), FakeMedia()
+        bot = DownloaderBot(CFG, media, tg)
+        await bot.handle(self.update(URL))
+        data = tg.uploaded[0][3]["inline_keyboard"][0][0]["callback_data"]
+        await bot.handle({"callback_query": {"id": "1", "data": data, "from": {"id": 101},
+                                             "message": {"chat": {"type": "private", "id": 101}}}})
+        self.assertIn("expired", tg.sent[-1][1])
+        self.assertEqual(media.download.await_count, 1)
+
+    async def test_proxy_denies_other_hosts(self):
+        proxy = SafeProxy()
+        address = await proxy.start()
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", int(address.rsplit(":", 1)[1]))
+            w.write(b"CONNECT 169.254.169.254:443 HTTP/1.1\r\n\r\n")
+            await w.drain()
+            self.assertIn(b"403", await r.read(1024))
+            w.close()
+            await w.wait_closed()
+        finally:
+            await proxy.close()
+
+    async def test_ffmpeg_audio(self):
+        with tempfile.TemporaryDirectory() as f:
+            source, target = Path(f)/"test.wav", Path(f)/"test.mp3"
+            await run_process("ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                              "-i", "anullsrc=r=44100:cl=mono", "-t", "1", str(source))
+            await extract_audio(source, target)
+            self.assertGreater(target.stat().st_size, 100)
