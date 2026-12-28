@@ -1,0 +1,229 @@
+"""Public media metadata and bounded media transfers."""
+import asyncio
+import json
+import os
+import sys
+import re
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import urljoin
+import httpx
+from .security import check_url
+
+MAX_ITEMS = 10
+UA = "BetaDownloader/1.0 (public media client)"
+VIDEO = {"mp4", "webm", "mov", "m4v", "mkv"}
+IMAGE = {"jpg", "jpeg", "png", "webp", "gif"}
+
+
+class MediaError(Exception):
+    pass
+
+
+async def run_process(*args, timeout=45, env=None):
+    proc = await asyncio.create_subprocess_exec(
+        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=env
+    )
+    try:
+        # Bound extractor output as well as execution time.
+        async with asyncio.timeout(timeout):
+            output = bytearray()
+            while chunk := await proc.stdout.read(65536):
+                output.extend(chunk)
+                if len(output) > 8 * 1024 * 1024:
+                    raise MediaError("Response too large")
+            code = await proc.wait()
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    if code:
+        raise MediaError("Media is unavailable or requires access.")
+    return bytes(output)
+
+
+def safe_headers(entry):
+    headers = entry.get("http_headers") or {}
+    return {k: str(v)[:1024] for k, v in headers.items()
+            if k.lower() in {"referer", "user-agent", "origin"} and not re.search(r"[\r\n]", str(v))}
+
+
+def accepted_url(url):
+    try:
+        check_url(url, media=True)
+        return True
+    except ValueError:
+        return False
+
+
+def normalize(info, max_bytes):
+    """Return only directly usable HTTPS video/image files, not manifests or DRM."""
+    entries = info.get("entries")
+    if entries is None:
+        entries = [info]
+    out = []
+    for e in entries[:MAX_ITEMS]:
+        if not isinstance(e, dict) or e.get("has_drm") or e.get("is_live"):
+            continue
+        choices = []
+        for f in list(e.get("formats") or []) + [e]:
+            ext = str(f.get("ext") or "").lower()
+            protocol = f.get("protocol") or "https"
+            if protocol != "https" or not accepted_url(f.get("url")) or f.get("has_drm"):
+                continue
+            if ext in VIDEO:
+                if f.get("vcodec") == "none" or f.get("acodec") == "none":
+                    continue
+                kind = "video"
+            elif ext in IMAGE:
+                kind = "image"
+            else:
+                continue
+            size = f.get("filesize") or f.get("filesize_approx")
+            if isinstance(size, (int, float)) and size > max_bytes:
+                continue
+            choices.append({
+                "url": f["url"], "type": kind, "ext": ext,
+                "quality": f.get("format_note") or f.get("resolution") or "original",
+                "height": f.get("height") or 0,
+                "headers": safe_headers({**e, "http_headers": {**(e.get("http_headers") or {}), **(f.get("http_headers") or {})}}),
+                "preview_only": False,
+            })
+        if not choices:
+            continue
+        choices.sort(key=lambda x: (x["ext"] == "mp4", min(1080, x["height"])), reverse=True)
+        item = choices[0]
+        item["title"] = str(e.get("title") or info.get("title") or "")[:300]
+        item["caption"] = str(e.get("description") or info.get("description") or item["title"])[:1000]
+        item["thumbnail"] = e.get("thumbnail") if accepted_url(e.get("thumbnail")) else None
+        if not any(i["url"] == item["url"] for i in out):
+            out.append(item)
+    return out
+
+
+class OpenGraph(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.meta = {}
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "meta":
+            a = dict(attrs)
+            name = a.get("property") or a.get("name")
+            if name and a.get("content"):
+                self.meta.setdefault(name.lower(), a["content"])
+
+
+class MediaService:
+    def __init__(self, proxy, cfg):
+        self.proxy = proxy
+        self.max_bytes = cfg.max_mb * 1024**2
+        self.slots = asyncio.Semaphore(cfg.worker_count)
+        self.http = httpx.AsyncClient(proxy=proxy, trust_env=False, timeout=20, follow_redirects=False,
+                                      headers={"User-Agent": UA})
+
+    async def close(self):
+        await self.http.aclose()
+
+    async def _get(self, url, headers=None, max_bytes=2 * 1024**2, target=None, allowed_types=None):
+        # Resolve and validate every redirect; actual DNS/IP enforcement is in SafeProxy.
+        for _ in range(5):
+            if not accepted_url(url):
+                raise MediaError("Unsupported media host.")
+            async with self.http.stream("GET", url, headers=headers or {}) as res:
+                if res.is_redirect:
+                    if not res.headers.get("location"):
+                        raise MediaError("Invalid redirect.")
+                    url = urljoin(url, res.headers["location"])
+                    continue
+                if res.status_code != 200:
+                    raise MediaError("Public media is unavailable.")
+                ctype = res.headers.get("content-type", "").split(";")[0].lower()
+                if allowed_types and not any(ctype.startswith(t) for t in allowed_types):
+                    raise MediaError("Not a downloadable media file.")
+                try:
+                    if int(res.headers.get("content-length", "0")) > max_bytes:
+                        raise MediaError("File exceeds size limit.")
+                except ValueError:
+                    raise MediaError("Invalid file size.") from None
+                size, buf = 0, bytearray()
+                file = target.open("wb") if target else None
+                try:
+                    async for chunk in res.aiter_bytes(65536):
+                        size += len(chunk)
+                        if size > max_bytes:
+                            raise MediaError("File exceeds size limit.")
+                        if file:
+                            file.write(chunk)
+                        else:
+                            buf.extend(chunk)
+                finally:
+                    if file:
+                        file.close()
+                if not size:
+                    raise MediaError("Empty media.")
+                return bytes(buf)
+        raise MediaError("Too many redirects.")
+
+    async def og(self, url, platform):
+        html = await self._get(url, allowed_types=("text/html",))
+        p = OpenGraph()
+        p.feed(html.decode("utf-8", "replace"))
+        m = p.meta
+        video = m.get("og:video:secure_url") or m.get("og:video:url") or m.get("og:video")
+        pic = m.get("og:image:secure_url") or m.get("og:image")
+        # Embedded players aren't direct video files. Image metadata is explicitly a preview.
+        if accepted_url(video) and (m.get("og:video:type") == "video/mp4" or ".mp4" in video.split("?")[0]):
+            link, kind, ext, preview = video, "video", "mp4", False
+        elif accepted_url(pic) and platform in {"instagram", "pinterest", "picsart", "facebook", "tiktok"}:
+            link, kind, ext, preview = pic, "image", "jpg", True
+        else:
+            raise MediaError("No publicly downloadable media found.")
+        return [{"url": link, "type": kind, "ext": ext, "quality": "preview" if preview else "original",
+                 "title": m.get("og:title", "")[:300], "caption": m.get("og:description", "")[:1000],
+                 "thumbnail": pic if accepted_url(pic) else None, "headers": {"Referer": url},
+                 "preview_only": preview}]
+
+    async def extract(self, url):
+        platform = check_url(url)
+        async with self.slots, asyncio.timeout(65):
+            items = []
+            try:
+                # No login cookies or arbitrary config. Network traffic uses the restricted proxy.
+                # The extractor has no access to the bot or API credentials via its environment.
+                env = {k: v for k, v in os.environ.items() if k in {"PATH", "HOME", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR", "TMPDIR", "SYSTEMROOT"}}
+                env.update({"HTTP_PROXY": self.proxy, "HTTPS_PROXY": self.proxy,
+                       "ALL_PROXY": self.proxy, "NO_PROXY": "", "http_proxy": self.proxy,
+                       "https_proxy": self.proxy, "all_proxy": self.proxy, "no_proxy": ""})
+                raw = await run_process(
+                    sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-plugin-dirs",
+                    "--no-cache-dir", "--proxy", self.proxy, "--no-warnings", "--no-progress",
+                    "--dump-single-json", "--skip-download", "--playlist-end", str(MAX_ITEMS),
+                    "--socket-timeout", "10", "--retries", "0", "--extractor-retries", "0",
+                    "--", url, timeout=40, env=env)
+                items = normalize(json.loads(raw), self.max_bytes)
+            except (MediaError, ValueError, OSError, TimeoutError):
+                pass
+            if not items:
+                try:
+                    items = await self.og(url, platform)
+                except (MediaError, httpx.HTTPError, ValueError, TimeoutError):
+                    raise MediaError("No accessible media. The post may be private, blocked or unsupported.") from None
+            return {"success": True, "platform": platform, "items": items}
+
+    async def download(self, item, path: Path):
+        async with self.slots, asyncio.timeout(90):
+            allowed = ("video/", "application/octet-stream") if item["type"] == "video" else ("image/", "application/octet-stream")
+            await self._get(item["url"], headers=item["headers"], max_bytes=self.max_bytes,
+                            target=path, allowed_types=allowed)
+
+
+async def extract_audio(source, target, *, snippet=False, max_bytes=45*1024**2):
+    args = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-protocol_whitelist", "file,pipe", "-i", str(source), "-vn"]
+    if snippet:
+        args += ["-t", "12"]
+    args += ["-c:a", "libmp3lame", "-b:a", "128k", "-fs", str(max_bytes), "-y", str(target)]
+    await run_process(*args, timeout=45)
+    if not target.exists() or not 0 < target.stat().st_size <= max_bytes:
+        raise MediaError("No usable audio or audio exceeds the size limit.")
