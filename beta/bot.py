@@ -92,6 +92,7 @@ class DownloaderBot:
         self.last_success = 0.0
         self.audit_queue = asyncio.Queue(maxsize=128)
         self.audit_dropped = 0
+        self.audit_delivered = False
         self.languages = {}
         self.shares = {}
 
@@ -103,7 +104,7 @@ class DownloaderBot:
         if not self.cfg.logger_id:
             return
         stamp = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
-        line = f"{stamp} | {event}" + (f" | ID: {user}" if user else "")
+        line = f"{stamp} | {event}" + (f" | ID: {user}" if user and self.cfg.logger_id > 0 else "")
         try:
             self.audit_queue.put_nowait(line)
         except asyncio.QueueFull:
@@ -118,8 +119,11 @@ class DownloaderBot:
             self.audit_dropped = 0
         try:
             await self.tg.send(self.cfg.logger_id, "📋 BETA ACTIVITY LOG\n\n" + "\n".join(lines))
+            if not self.audit_delivered:
+                self.audit_delivered = True
+                log.info("Activity logger delivered first batch")
         except TelegramError:
-            log.warning("Owner DM logger unavailable; open the bot and send /start")
+            log.warning("Activity logger unavailable; check bot membership and send-message permission in the logger chat")
 
     async def audit_loop(self):
         while True:
@@ -146,7 +150,7 @@ class DownloaderBot:
         user = actor["id"]
         name = " ".join(str(actor.get("first_name") or "friend").split())[:60]
         return self.tr(user,
-            f"👋 Hey {name}! Welcome to BETA SOCIAL.\n\n⚡ Your media downloader is connected.\n\n📎 Drop a public post link to download its available video or photo.\n\nInstagram · Facebook · TikTok · Pinterest · Picsart\n\n🔒 Download only content you own or have permission to use. Activity metadata is logged; files are only shared with the owner when you explicitly choose to share.",
+            f"👋 Hey {name}! Welcome to BETA SOCIAL.\n\n⚡ Your media downloader is connected.\n\n📎 Drop a public post link to download its available video or photo.\n\nInstagram · Facebook · TikTok · Pinterest · Picsart\n\n🔒 Download only content you own or have permission to use. Activity metadata is logged; files are only shared with the configured support chat when you explicitly choose to share.",
             f"👋 नमस्ते {name}! BETA SOCIAL में स्वागत है।\n\n⚡ आपका डाउनलोडर तैयार है।\n\n📎 सार्वजनिक पोस्ट का लिंक भेजें।\n\nInstagram · Facebook · TikTok · Pinterest · Picsart\n\n🔒 केवल अपनी या अनुमति वाली मीडिया डाउनलोड करें। गतिविधि की जानकारी लॉग होती है; फ़ाइल आपकी अनुमति के बिना मालिक को नहीं भेजी जाती।")
 
     def help_text(self, user=None):
@@ -159,7 +163,7 @@ class DownloaderBot:
                 "Instagram • Facebook • TikTok • Pinterest • Picsart\n"
                 "Video actions: make an MP3 from media you have rights to use, or identify a track "
                 "(if recognition is configured; a short audio sample is sent to AudD).\n\n"
-                "Privacy: the owner receives limited activity logs (Telegram ID, action and outcome). Media is not shared unless you explicitly choose Share with owner.\n\n"
+                "Privacy: limited activity logs record actions and outcomes. Media is not shared unless you explicitly choose Share with support.\n\n"
                 "Only download content you own or have permission to download. "
                 "Private/restricted posts and YouTube are not supported.")
 
@@ -176,7 +180,7 @@ class DownloaderBot:
         ok, msg = await self.verify(user)
         if not ok:
             self.audit("Membership check blocked", user)
-            await self.tg.send(chat, msg + "\n\nActivity type and Telegram ID are logged; media is never shared without your explicit consent.", self.join_panel())
+            await self.tg.send(chat, msg + "\n\nActivity metadata is logged; media is never shared without your explicit consent.", self.join_panel())
         return ok
 
     def cleanup(self):
@@ -223,15 +227,16 @@ class DownloaderBot:
                     await self.tg.send(chat, "This sharing action expired.")
                     return
                 if action == "share":
-                    await self.tg.send(chat, "Share this media with the bot owner? They will receive a copy, platform and your Telegram ID. Only confirm if you have permission to share it.",
+                    destination = "the logger group and its members" if self.cfg.logger_id < 0 else "the bot owner"
+                    await self.tg.send(chat, f"Share this media with {destination}? They will receive a copy and platform. Only confirm if you have permission to share it.",
                                        keyboard([[{"text": "✅ Confirm share", "callback_data": "confirmshare:" + key}]]))
                 else:
                     self.shares.pop(key, None)
                     try:
                         await self.tg.call("copyMessage", {"chat_id": self.cfg.logger_id, "from_chat_id": chat,
-                            "message_id": item[3], "caption": f"📨 User-approved share\nSource: {item[4]}\nRequester ID: {user}"})
+                            "message_id": item[3], "caption": f"📨 User-approved share\nSource: {item[4]}"})
                         self.audit("User-approved media share", user)
-                        await self.tg.send(chat, "✅ Media shared with the owner.")
+                        await self.tg.send(chat, "✅ Media shared with the configured support chat.")
                     except TelegramError:
                         await self.tg.send(chat, "Sharing failed. Contact Support.")
                 return
@@ -267,7 +272,7 @@ class DownloaderBot:
             await self.tg.send(chat, "🌐 Choose your language / भाषा चुनें", self.language_panel())
             return
         if command == "/privacy":
-            await self.tg.send(chat, "🔒 Activity logs contain your Telegram ID, action and outcome. Your files and source links are not automatically sent to the owner. Use Share with owner on a result only when you want to share that file and have permission to do so.", self.home_panel(user))
+            await self.tg.send(chat, "🔒 Activity logs record actions and outcomes. Private owner logs may include your Telegram ID; group logs do not. Your files and source links are not automatically sent to the logger. Use Share with support only when you want to share that file and have permission to do so.", self.home_panel(user))
             return
         if command == "/id":
             self.audit("ID command", user)
@@ -355,7 +360,7 @@ class DownloaderBot:
                         share_key = None
                         if self.cfg.logger_id and user != self.cfg.logger_id:
                             share_key = secrets.token_urlsafe(9)
-                            rows.append([{"text": "📨 Share with owner", "callback_data": "share:" + share_key}])
+                            rows.append([{"text": "📨 Share with support", "callback_data": "share:" + share_key}])
                         kind = item["type"]
                         if (kind == "video" and item["ext"] != "mp4") or (
                             kind == "image" and path.stat().st_size > 9 * 1024**2):
@@ -379,7 +384,10 @@ class DownloaderBot:
                 await self.tg.send(chat, f"Sent {sent}/{len(result['items'])} available items; remaining files could not be uploaded.")
             else:
                 self.audit(f"Download sent: {sent} items", user)
-        except (MediaError, ValueError, httpx.HTTPError, TimeoutError):
+        except MediaError as exc:
+            self.audit("Download unavailable", user)
+            await self.tg.send(chat, f"❌ {str(exc)}\nIf a video is expected, send the original public post link.", self.home_panel(user))
+        except (ValueError, httpx.HTTPError, TimeoutError):
             self.audit("Download unavailable", user)
             await self.tg.send(chat, "❌ Media unavailable. The link may be private, blocked, too large or unsupported.", self.home_panel())
         finally:
@@ -447,6 +455,12 @@ class DownloaderBot:
                 except TelegramError:
                     log.warning("Telegram command menu could not be registered")
                 self.audit("Bot started")
+                if self.cfg.logger_id < 0:
+                    try:
+                        member = await self.tg.call("getChatMember", {"chat_id": self.cfg.logger_id, "user_id": me["id"]})
+                        log.info("Logger group bot status: %s", member.get("status"))
+                    except TelegramError:
+                        log.warning("Logger group unavailable; add the bot and allow it to send messages")
                 for channel in self.cfg.channels:
                     try:
                         member = await self.tg.call("getChatMember", {"chat_id": channel, "user_id": me["id"]})

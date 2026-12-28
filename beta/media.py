@@ -14,6 +14,7 @@ MAX_ITEMS = 10
 UA = "BetaDownloader/1.0 (public media client)"
 VIDEO = {"mp4", "webm", "mov", "m4v", "mkv"}
 IMAGE = {"jpg", "jpeg", "png", "webp", "gif"}
+HLS_PROTOCOLS = {"m3u8", "m3u8_native"}
 
 
 class MediaError(Exception):
@@ -70,7 +71,7 @@ def creator_name(*sources):
 
 
 def normalize(info, max_bytes, platform=None):
-    """Return only directly usable HTTPS video/image files, not manifests or DRM."""
+    """Prefer direct media; admit public, non-DRM HLS for supported video posts."""
     entries = info.get("entries")
     if entries is None:
         entries = [info]
@@ -82,7 +83,10 @@ def normalize(info, max_bytes, platform=None):
         for f in list(e.get("formats") or []) + [e]:
             ext = str(f.get("ext") or "").lower()
             protocol = f.get("protocol") or "https"
-            if protocol != "https" or not accepted_url(f.get("url")) or f.get("has_drm"):
+            source_url = f.get("url")
+            hls = platform in {"pinterest", "instagram", "facebook", "tiktok"} and (protocol in HLS_PROTOCOLS or (
+                isinstance(source_url, str) and urlsplit(source_url).path.lower().endswith(".m3u8")))
+            if (protocol != "https" and not hls) or not accepted_url(f.get("url")) or f.get("has_drm"):
                 continue
             if ext in VIDEO:
                 if f.get("vcodec") == "none" or (f.get("acodec") == "none" and platform != "pinterest"):
@@ -96,7 +100,8 @@ def normalize(info, max_bytes, platform=None):
             if isinstance(size, (int, float)) and size > max_bytes:
                 continue
             choices.append({
-                "url": f["url"], "type": kind, "ext": ext,
+                "url": f["url"], "type": kind, "ext": "mp4" if hls else ext,
+                "transport": "hls" if hls else "direct",
                 "quality": f.get("format_note") or f.get("resolution") or "original",
                 "height": f.get("height") or 0,
                 "headers": safe_headers({**e, "http_headers": {**(e.get("http_headers") or {}), **(f.get("http_headers") or {})}}),
@@ -105,7 +110,7 @@ def normalize(info, max_bytes, platform=None):
             })
         if not choices:
             continue
-        choices.sort(key=lambda x: (x["type"] == "video", x["audio_available"], x["ext"] == "mp4", min(1080, x["height"])), reverse=True)
+        choices.sort(key=lambda x: (x["type"] == "video", x["audio_available"], x["transport"] == "direct", x["ext"] == "mp4", min(1080, x["height"])), reverse=True)
         item = choices[0]
         item["title"] = str(e.get("title") or info.get("title") or "")[:300]
         item["caption"] = str(e.get("description") or info.get("description") or item["title"])[:1000]
@@ -161,6 +166,7 @@ def pinterest_video(page, url, max_bytes):
         return None, False
     stack = list(page.scripts)
     seen_video = False
+    image_candidate = None
     for _ in range(30000):
         if not stack:
             break
@@ -172,36 +178,112 @@ def pinterest_video(page, url, max_bytes):
             continue
         matching = str(obj.get("id") or obj.get("pin_id") or "") == pin_id
         if matching:
-            videos = obj.get("videos") or obj.get("video")
-            if videos:
+            videos = [obj.get(k) for k in ("videos", "video", "video_list", "videoList", "story_pin_data", "storyPinData") if obj.get(k)]
+            video_nodes = list(videos)
+            if obj.get("videos") or obj.get("video") or obj.get("video_list") or obj.get("videoList"):
                 seen_video = True
-            if isinstance(videos, dict):
-                video_list = videos.get("video_list") or videos.get("videoList") or videos
-                entries = video_list.values() if isinstance(video_list, dict) else video_list if isinstance(video_list, list) else []
-                choices = []
-                for entry in entries:
-                    if not isinstance(entry, dict):
-                        continue
-                    link = entry.get("url") or entry.get("contentUrl")
-                    if not accepted_url(link) or not urlsplit(link).path.lower().endswith(".mp4"):
-                        continue
-                    try:
-                        size = int(entry.get("filesize") or entry.get("size") or 0)
-                        height = min(1080, int(entry.get("height") or 0))
-                    except (TypeError, ValueError):
-                        continue
-                    if size > max_bytes:
-                        continue
-                    choices.append((height, link))
-                if choices:
-                    _, link = max(choices)
-                    return {"url": link, "type": "video", "ext": "mp4", "quality": "original",
-                            "title": str(obj.get("title") or page.meta.get("og:title", ""))[:300],
-                            "caption": str(obj.get("description") or page.meta.get("og:description", ""))[:1000],
-                            "creator": creator_name(obj), "audio_available": True,
-                            "thumbnail": None, "headers": {"Referer": url}, "preview_only": False}, True
+            choices = []
+            for _ in range(5000):
+                if not video_nodes:
+                    break
+                entry = video_nodes.pop()
+                if isinstance(entry, list):
+                    video_nodes.extend(entry)
+                if not isinstance(entry, dict):
+                    continue
+                if any(key in entry for key in ("video_list", "videoList", "video")):
+                    seen_video = True
+                video_nodes.extend(entry.values())
+                link = entry.get("url") or entry.get("contentUrl") or entry.get("src")
+                if not accepted_url(link) or not urlsplit(link).path.lower().endswith((".mp4", ".m3u8")):
+                    continue
+                try:
+                    size = int(entry.get("filesize") or entry.get("size") or 0)
+                    height = min(1080, int(entry.get("height") or 0))
+                except (TypeError, ValueError):
+                    continue
+                if size > max_bytes:
+                    continue
+                direct = urlsplit(link).path.lower().endswith(".mp4")
+                choices.append((direct, height, link))
+            details = {"title": str(obj.get("title") or page.meta.get("og:title", ""))[:300],
+                       "caption": str(obj.get("description") or page.meta.get("og:description", ""))[:1000],
+                       "creator": creator_name(obj), "thumbnail": None, "headers": {"Referer": url}, "preview_only": False}
+            if choices:
+                direct, _, link = max(choices)
+                return {**details, "url": link, "type": "video", "ext": "mp4", "quality": "original",
+                        "transport": "direct" if direct else "hls", "audio_available": True}, True
+            images = obj.get("images")
+            if isinstance(images, dict) and isinstance(images.get("orig"), dict):
+                link = images["orig"].get("url")
+                ext = urlsplit(link).path.rsplit(".", 1)[-1].lower() if accepted_url(link) else ""
+                if ext in IMAGE:
+                    image_candidate = {**details, "url": link, "type": "image", "ext": ext, "quality": "original", "transport": "direct", "audio_available": False}
         stack.extend(obj.values())
-    return None, seen_video
+    return (None if seen_video else image_candidate), seen_video
+
+
+def hls_attributes(line):
+    return {key: value.strip('"') for key, value in re.findall(r'([A-Z0-9-]+)=("[^"\r\n]*"|[^,\r\n]*)', line)}
+
+
+def parse_hls(text, base):
+    """Read only clear, finite public HLS. Return variants or validated segment URLs."""
+    lines = [line.strip() for line in text.lstrip("\ufeff").splitlines() if line.strip()]
+    if not lines or lines[0] != "#EXTM3U" or len(lines) > 3000:
+        raise MediaError("Invalid public HLS playlist.")
+    variants, segments, audio = [], [], {}
+    init = None
+    pending_variant = None
+    for line in lines[1:]:
+        if line.startswith(("#EXT-X-KEY:", "#EXT-X-SESSION-KEY:")):
+            if hls_attributes(line).get("METHOD") != "NONE":
+                raise MediaError("Encrypted or protected streams are not supported.")
+        elif line.startswith("#EXT-X-BYTERANGE"):
+            raise MediaError("Byte-range playlists are not supported.")
+        elif line.startswith("#EXT-X-MEDIA:"):
+            attrs = hls_attributes(line)
+            if attrs.get("TYPE") == "AUDIO" and attrs.get("GROUP-ID") and attrs.get("URI"):
+                group = attrs["GROUP-ID"]
+                target = urljoin(base, attrs["URI"])
+                if not accepted_url(target):
+                    raise MediaError("Unsupported audio stream host.")
+                if group not in audio or attrs.get("DEFAULT") == "YES":
+                    audio[group] = target
+        elif line.startswith("#EXT-X-STREAM-INF:"):
+            pending_variant = hls_attributes(line)
+        elif line.startswith("#EXT-X-MAP:"):
+            attrs = hls_attributes(line)
+            if attrs.get("BYTERANGE") or not attrs.get("URI"):
+                raise MediaError("Unsupported stream initialization.")
+            target = urljoin(base, attrs["URI"])
+            if not accepted_url(target) or (init is not None and target != init):
+                raise MediaError("Unsupported stream initialization.")
+            init = target
+        elif line.startswith("#EXT-X-DISCONTINUITY"):
+            raise MediaError("Discontinuous playlists are not supported.")
+        elif not line.startswith("#"):
+            target = urljoin(base, line)
+            if not accepted_url(target):
+                raise MediaError("Unsupported stream host.")
+            if pending_variant is not None:
+                try:
+                    bandwidth = int(pending_variant.get("BANDWIDTH", 0))
+                    height = int(pending_variant.get("RESOLUTION", "0x0").split("x")[-1])
+                except ValueError:
+                    bandwidth, height = 0, 0
+                variants.append((height, bandwidth, target, pending_variant.get("AUDIO")))
+                pending_variant = None
+            else:
+                segments.append(target)
+    if variants:
+        # Prefer <=720p; cap bandwidth to fit the Telegram upload limit.
+        variants.sort(key=lambda v: (v[0] <= 720, min(v[0], 720), -v[1]), reverse=True)
+        height, bandwidth, uri, group = variants[0]
+        return {"variant": uri, "audio": audio.get(group)}
+    if "#EXT-X-ENDLIST" not in lines or not segments or len(segments) > 180:
+        raise MediaError("Live, incomplete or oversized playlists are not supported.")
+    return {"parts": ([init] if init else []) + segments}
 
 
 class MediaService:
@@ -215,7 +297,7 @@ class MediaService:
     async def close(self):
         await self.http.aclose()
 
-    async def _get(self, url, headers=None, max_bytes=2 * 1024**2, target=None, allowed_types=None):
+    async def _get(self, url, headers=None, max_bytes=2 * 1024**2, target=None, allowed_types=None, return_url=False):
         # Resolve and validate every redirect; actual DNS/IP enforcement is in SafeProxy.
         for _ in range(5):
             if not accepted_url(url):
@@ -252,30 +334,39 @@ class MediaService:
                         file.close()
                 if not size:
                     raise MediaError("Empty media.")
-                return bytes(buf)
+                return (bytes(buf), url) if return_url else bytes(buf)
         raise MediaError("Too many redirects.")
 
-    async def og(self, url, platform):
-        html = await self._get(url, max_bytes=6*1024**2 if platform == "pinterest" else 2*1024**2, allowed_types=("text/html",))
+    async def og(self, url, platform, html=None):
+        if html is None:
+            html = await self._get(url, max_bytes=6*1024**2 if platform == "pinterest" else 2*1024**2, allowed_types=("text/html",))
         p = OpenGraph()
         p.feed(html.decode("utf-8", "replace"))
         m = p.meta
         video = m.get("og:video:secure_url") or m.get("og:video:url") or m.get("og:video")
         pic = m.get("og:image:secure_url") or m.get("og:image")
         pin_item, pin_video = pinterest_video(p, url, self.max_bytes) if platform == "pinterest" else (None, False)
-        if pin_item:
+        if pin_item and pin_item["type"] == "video":
             pin_item["thumbnail"] = pic if accepted_url(pic) else None
             return [pin_item]
         # Embedded players aren't direct video files. Image metadata is explicitly a preview.
         if accepted_url(video) and (m.get("og:video:type") == "video/mp4" or ".mp4" in video.split("?")[0]):
             link, kind, ext, preview = video, "video", "mp4", False
+        elif accepted_url(video) and urlsplit(video).path.lower().endswith(".m3u8"):
+            link, kind, ext, preview = video, "video", "mp4", False
         elif pin_video or m.get("og:type", "").startswith("video") or video:
             raise MediaError("This video is not available as a public MP4.")
+        elif pin_item:
+            pin_item["thumbnail"] = pic if accepted_url(pic) else None
+            return [pin_item]
+        elif platform == "pinterest":
+            raise MediaError("Pinterest exposed a preview only, not a verified video or original photo.")
         elif accepted_url(pic) and platform in {"instagram", "pinterest", "picsart", "facebook", "tiktok"}:
             link, kind, ext, preview = pic, "image", "jpg", True
         else:
             raise MediaError("No publicly downloadable media found.")
         return [{"url": link, "type": kind, "ext": ext, "quality": "preview" if preview else "original",
+                 "transport": "hls" if urlsplit(link).path.lower().endswith(".m3u8") else "direct",
                  "title": m.get("og:title", "")[:300], "caption": m.get("og:description", "")[:1000],
                  "creator": m.get("article:author", "")[:120] if not m.get("article:author", "").startswith("http") else "",
                  "audio_available": kind == "video",
@@ -286,6 +377,14 @@ class MediaService:
         platform = check_url(url)
         async with self.slots, asyncio.timeout(65):
             items = []
+            html = None
+            if platform == "pinterest" and urlsplit(url).hostname == "pin.it":
+                try:
+                    html, final_url = await self._get(url, max_bytes=6*1024**2, allowed_types=("text/html",), return_url=True)
+                    if check_url(final_url) == "pinterest":
+                        url = final_url
+                except (MediaError, httpx.HTTPError, ValueError, TimeoutError):
+                    pass
             try:
                 # No login cookies or arbitrary config. Network traffic uses the restricted proxy.
                 # The extractor has no access to the bot or API credentials via its environment.
@@ -302,15 +401,67 @@ class MediaService:
                 items = normalize(json.loads(raw), self.max_bytes, platform=platform)
             except (MediaError, ValueError, OSError, TimeoutError):
                 pass
-            if not items:
+            # An extractor may return a poster for a video pin. Inspect the public post
+            # too, and replace the poster if real video metadata is available.
+            if not items or (platform == "pinterest" and all(item["type"] == "image" for item in items)):
                 try:
-                    items = await self.og(url, platform)
-                except (MediaError, httpx.HTTPError, ValueError, TimeoutError):
-                    raise MediaError("No accessible media. The post may be private, blocked or unsupported.") from None
+                    public_items = await self.og(url, platform, html=html)
+                    if not items or platform == "pinterest" or any(item["type"] == "video" for item in public_items):
+                        items = public_items
+                except (MediaError, httpx.HTTPError, ValueError, TimeoutError) as exc:
+                    if not items or platform == "pinterest":
+                        raise MediaError("No verified downloadable video or original photo. The post may be restricted or the site may expose only a preview.") from exc
             return {"success": True, "platform": platform, "items": items}
+
+    async def hls_parts(self, url, headers, depth=0):
+        if depth > 2:
+            raise MediaError("Too many nested playlists.")
+        raw, final_url = await self._get(url, headers=headers, max_bytes=512*1024, return_url=True)
+        data = parse_hls(raw.decode("utf-8", "replace"), final_url)
+        if "parts" in data:
+            return data["parts"], None
+        main, nested_audio = await self.hls_parts(data["variant"], headers, depth+1)
+        audio = nested_audio
+        if data.get("audio"):
+            audio, _ = await self.hls_parts(data["audio"], headers, depth+1)
+        return main, audio
+
+    async def download_hls(self, item, path):
+        """Fetch bounded verified segments through the proxy; FFmpeg only sees local files."""
+        main, audio = await self.hls_parts(item["url"], item["headers"])
+        remaining = self.max_bytes
+        video_path = path.with_name(path.stem + ".video-stream")
+        audio_path = path.with_name(path.stem + ".audio-stream")
+        try:
+            for parts, dest in ((main, video_path), (audio, audio_path)):
+                if not parts:
+                    continue
+                with dest.open("wb") as output:
+                    for part in parts:
+                        if remaining <= 0:
+                            raise MediaError("Video exceeds Telegram file limit.")
+                        blob = await self._get(part, headers=item["headers"], max_bytes=remaining,
+                                               allowed_types=("video/", "audio/", "application/octet-stream", "application/mp4", "binary/octet-stream"))
+                        output.write(blob)
+                        remaining -= len(blob)
+            args = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe", "-i", str(video_path)]
+            if audio:
+                args += ["-protocol_whitelist", "file,pipe", "-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0"]
+            else:
+                args += ["-map", "0:v:0", "-map", "0:a:0?"]
+            args += ["-c", "copy", "-movflags", "+faststart", "-y", str(path)]
+            await run_process(*args, timeout=35)
+            if not path.exists() or not 0 < path.stat().st_size <= self.max_bytes:
+                raise MediaError("Video exceeds Telegram file limit or is unavailable.")
+        finally:
+            video_path.unlink(missing_ok=True)
+            audio_path.unlink(missing_ok=True)
 
     async def download(self, item, path: Path):
         async with self.slots, asyncio.timeout(90):
+            if item.get("transport") == "hls":
+                await self.download_hls(item, path)
+                return
             allowed = ("video/", "application/octet-stream") if item["type"] == "video" else ("image/", "application/octet-stream")
             await self._get(item["url"], headers=item["headers"], max_bytes=self.max_bytes,
                             target=path, allowed_types=allowed)

@@ -17,6 +17,20 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
+async def metadata_probe(service, url):
+    """Optional operator-provided public URL check. Metadata only; no media download."""
+    log = logging.getLogger("beta.probe")
+    try:
+        platform = check_url(url)
+        result = await service.extract(url)
+        kinds = ", ".join(f"{item.get('type', 'unknown')}:{item.get('transport', 'direct')}" for item in result["items"])
+        log.info("Public metadata probe %s: %s", platform, kinds)
+    except (MediaError, ValueError, TimeoutError) as exc:
+        log.warning("Public metadata probe unavailable (%s)", type(exc).__name__)
+    except Exception as exc:
+        log.warning("Public metadata probe failed (%s)", type(exc).__name__)
+
+
 def create_app(config=None, media_override=None, bot_override=None):
     @asynccontextmanager
     async def lifespan(app):
@@ -29,10 +43,15 @@ def create_app(config=None, media_override=None, bot_override=None):
         app.state.inflight = 0
         bot = bot_override or (DownloaderBot(cfg, service) if cfg.bot_token else None)
         task = asyncio.create_task(bot.run()) if bot else None
+        probe_url = os.getenv("BETA_METADATA_PROBE_URL", "").strip()
+        probe_task = asyncio.create_task(metadata_probe(service, probe_url)) if probe_url else None
         app.state.bot = bot
         try:
             yield
         finally:
+            if probe_task:
+                probe_task.cancel()
+                await asyncio.gather(probe_task, return_exceptions=True)
             if task:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
