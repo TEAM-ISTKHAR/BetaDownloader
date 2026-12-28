@@ -39,6 +39,7 @@ Only download or convert media you own or have permission to use. The recognitio
 | `BOT_TOKEN` | Your private BotFather token |
 | `API_KEY` | Random secret string, at least 24 characters |
 | `OWNER_ID` | Your Telegram numeric ID (optional; /id returns it) |
+| `LOGGER_ID` | Owner's numeric Telegram ID for activity DMs (optional; owner must first message the bot) |
 | `UPDATE_CHANNEL` | `@betabot_hub` |
 | `SUPPORT_CHANNEL` | `@betabot_support` |
 | `AUDD_API_TOKEN` | Optional AudD recognition API token |
@@ -121,6 +122,8 @@ The API returns resolved direct media URLs, not hosted permanent copies; these U
 | `/stats` | Current job count (configured owner only) |
 
 After verification send the URL directly. For a video, the bot adds two inline buttons plus Update and Support. MP3 conversion uses the fetched video file; track recognition needs `AUDD_API_TOKEN` from [AudD](https://audd.io/). Audio actions expire in 30 minutes; resend the post after a restart or expiration.
+
+Optional DM activity logger sends action type, Telegram ID and outcome in batches to `LOGGER_ID`. No message text, links, captions, media, credentials or raw callback data are forwarded. The bot discloses this logging to users. Logs are best effort and the bounded in-memory queue is not persistent.
 
 ## Platform coverage and limitations
 
