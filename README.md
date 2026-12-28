@@ -117,13 +117,17 @@ The API returns resolved direct media URLs, not hosted permanent copies; these U
 | Command | Purpose |
 |---|---|
 | `/start` | Membership verification and welcome |
+| `/lang` | Choose English or Hindi for the main bot messages |
 | `/help` | Usage and platform limits |
+| `/privacy` | Activity logging and voluntary media sharing |
 | `/id` | Your own Telegram numeric ID |
 | `/stats` | Current job count (configured owner only) |
 
 After verification send the URL directly. For a video, the bot adds two inline buttons plus Update and Support. MP3 conversion uses the fetched video file; track recognition needs `AUDD_API_TOKEN` from [AudD](https://audd.io/). Audio actions expire in 30 minutes; resend the post after a restart or expiration.
 
-Optional DM activity logger sends action type, Telegram ID and outcome in batches to `LOGGER_ID`. No message text, links, captions, media, credentials or raw callback data are forwarded. The bot discloses this logging to users. Logs are best effort and the bounded in-memory queue is not persistent.
+Optional DM activity logger sends action type, Telegram ID and outcome in batches to `LOGGER_ID`. No message text, source links, credentials or raw callback data are forwarded. A recipient can optionally share a delivered file with the owner by selecting Share with owner and confirming; automatic media forwarding is disabled. The bot discloses this logging and sharing to users. Logs, language preferences and the bounded action queues are in memory and reset when the service restarts.
+
+Result messages show the connected platform and public creator name when the extractor supplies it. Unavailable creator details are not guessed. Telegram command suggestions are registered on startup.
 
 ## Platform coverage and limitations
 
@@ -132,7 +136,7 @@ Optional DM activity logger sends action type, Telegram ID and outcome in batche
 | Instagram | yt-dlp for supported public video and collection entries; public preview fallback |
 | Facebook | yt-dlp for supported public video; public preview fallback |
 | TikTok | yt-dlp for supported public video; public preview fallback |
-| Pinterest | yt-dlp for supported pins; public preview fallback |
+| Pinterest | yt-dlp, public direct MP4 metadata for the requested pin; silent progressive video when available; clearly marked image preview fallback |
 | Picsart | public Open Graph preview fallback, or supported direct extractor result |
 
 - Real-world support depends on platform changes, public access, CDN hostnames and Railway's outgoing IP. This cannot download private media merely from a link. Login-only stories, deleted posts, geo-restricted media, DRM, streaming-only manifests, separate audio/video tracks and unsupported carousel items may fail. Picsart may provide only a preview image.
