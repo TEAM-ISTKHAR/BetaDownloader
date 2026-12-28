@@ -1,0 +1,31 @@
+name: Build Docker image
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - beta/**
+      - Dockerfile
+      - requirements.txt
+      - .github/workflows/container.yml
+permissions:
+  contents: read
+  packages: write
+jobs:
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to GitHub Container Registry
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Build and publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker build --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" -t "$image:latest" -t "$image:${GITHUB_SHA}" .
+          docker push "$image:${GITHUB_SHA}"
+          docker push "$image:latest"
