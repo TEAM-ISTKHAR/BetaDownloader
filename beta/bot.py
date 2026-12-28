@@ -6,6 +6,7 @@ import re
 import secrets
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 import httpx
 from .media import MediaError, extract_audio
@@ -89,6 +90,37 @@ class DownloaderBot:
         self.pending = {}
         self.running = False
         self.last_success = 0.0
+        self.audit_queue = asyncio.Queue(maxsize=128)
+        self.audit_dropped = 0
+
+    def audit(self, event, user=None):
+        # Operational metadata only: never include user messages, URLs, media or secrets.
+        if not self.cfg.logger_id:
+            return
+        stamp = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+        line = f"{stamp} | {event}" + (f" | ID: {user}" if user else "")
+        try:
+            self.audit_queue.put_nowait(line)
+        except asyncio.QueueFull:
+            self.audit_dropped += 1
+
+    async def flush_audit(self):
+        lines = [await self.audit_queue.get()]
+        while len(lines) < 15 and not self.audit_queue.empty():
+            lines.append(self.audit_queue.get_nowait())
+        if self.audit_dropped:
+            lines.append(f"Dropped {self.audit_dropped} events (queue full)")
+            self.audit_dropped = 0
+        try:
+            await self.tg.send(self.cfg.logger_id, "📋 BETA ACTIVITY LOG\n\n" + "\n".join(lines))
+        except TelegramError:
+            log.warning("Owner DM logger unavailable; open the bot and send /start")
+
+    async def audit_loop(self):
+        while True:
+            await self.flush_audit()
+            # Batch bursts to avoid Telegram's per-chat flood limits.
+            await asyncio.sleep(2)
 
     def links(self):
         return [{"text": "📢 Updates", "url": "https://t.me/" + self.cfg.update_channel[1:]},
@@ -109,6 +141,7 @@ class DownloaderBot:
                 "Instagram • Facebook • TikTok • Pinterest • Picsart\n"
                 "Video actions: make an MP3 from media you have rights to use, or identify a track "
                 "(if recognition is configured; a short audio sample is sent to AudD).\n\n"
+                "Privacy: the bot owner receives limited activity logs (Telegram ID, action and outcome), not your messages, links or media.\n\n"
                 "Only download content you own or have permission to download. "
                 "Private/restricted posts and YouTube are not supported.")
 
@@ -124,7 +157,8 @@ class DownloaderBot:
     async def gate(self, chat, user):
         ok, msg = await self.verify(user)
         if not ok:
-            await self.tg.send(chat, msg, self.join_panel())
+            self.audit("Membership check blocked", user)
+            await self.tg.send(chat, msg + "\n\nActivity type and Telegram ID are logged; messages and media are not forwarded.", self.join_panel())
         return ok
 
     def cleanup(self):
@@ -151,6 +185,10 @@ class DownloaderBot:
             except TelegramError:
                 pass
             data = q.get("data", "")
+            event = {"join": "Verify membership", "help": "Help button"}.get(data)
+            if not event:
+                event = "MP3 requested" if data.startswith("mp3:") else "Track recognition requested" if data.startswith("identify:") else "Other button"
+            self.audit(event, user)
             if not await self.gate(chat, user):
                 return
             if data == "join":
@@ -164,9 +202,11 @@ class DownloaderBot:
                 action, key = data.split(":", 1)
                 item = self.actions.get(key)
                 if not item or item[1:3] != (user, chat):
+                    self.audit("Audio action expired or denied", user)
                     await self.tg.send(chat, "This action expired. Send the link again.")
                     return
                 if action == "identify" and not self.cfg.audd_token:
+                    self.audit("Recognition not configured", user)
                     await self.tg.send(chat, "Track recognition isn't configured yet. Contact Support.", self.home_panel())
                     return
                 await self.audio_request(chat, user, item[3], action)
@@ -174,9 +214,11 @@ class DownloaderBot:
         text = (msg.get("text") or msg.get("caption") or "").strip()
         command = text.split(" ", 1)[0].split("@", 1)[0].lower()
         if command == "/id":
+            self.audit("ID command", user)
             await self.tg.send(chat, f"Your Telegram ID: {user}")
             return
         if command == "/stats" and user == self.cfg.owner_id:
+            self.audit("Owner stats", user)
             await self.tg.send(chat, f"Beta Downloader online\nActive jobs: {len(self.active_users)}\nAvailable audio actions: {len(self.actions)}")
             return
         try:
@@ -184,7 +226,12 @@ class DownloaderBot:
         except ValueError:
             url = None
         if url:
+            self.audit(f"Download requested: {check_url(url)}", user)
             self.pending[user] = (time.monotonic() + 600, chat, url)
+        elif command in {"/start", "/help"}:
+            self.audit("Start" if command == "/start" else "Help", user)
+        else:
+            self.audit("Other input", user)
         if not await self.gate(chat, user):
             return
         self.pending.pop(user, None)
@@ -197,9 +244,11 @@ class DownloaderBot:
 
     async def begin(self, chat, user):
         if user in self.active_users or time.monotonic() < self.next_allowed.get(user, 0):
+            self.audit("Job rate limited", user)
             await self.tg.send(chat, "⏳ Please wait for the current job or try again in a few seconds.")
             return False
         if len(self.active_users) >= self.cfg.worker_count * 2:
+            self.audit("Job queue busy", user)
             await self.tg.send(chat, "The downloader is busy. Please retry shortly.")
             return False
         self.active_users.add(user)
@@ -255,10 +304,15 @@ class DownloaderBot:
                     except (MediaError, TelegramError, httpx.HTTPError, TimeoutError, OSError):
                         continue
             if not sent:
+                self.audit("Download failed", user)
                 await self.tg.send(chat, "❌ Unable to send media. It may be too large, expired or restricted.", self.home_panel())
             elif sent < len(result["items"]):
+                self.audit(f"Download partial: {sent} items", user)
                 await self.tg.send(chat, f"Sent {sent}/{len(result['items'])} available items; remaining files could not be uploaded.")
+            else:
+                self.audit(f"Download sent: {sent} items", user)
         except (MediaError, ValueError, httpx.HTTPError, TimeoutError):
+            self.audit("Download unavailable", user)
             await self.tg.send(chat, "❌ Media unavailable. The link may be private, blocked, too large or unsupported.", self.home_panel())
         finally:
             self.active_users.discard(user)
@@ -277,6 +331,7 @@ class DownloaderBot:
                 await extract_audio(source, target, snippet=(action == "identify"), max_bytes=self.media.max_bytes)
                 if action == "mp3":
                     await self.tg.upload(chat, target, "audio", "🎧 Audio • Beta Downloader", self.home_panel())
+                    self.audit("MP3 sent", user)
                 else:
                     # Explicit user action; never forward the social URL, Telegram ID, or other user details.
                     async with httpx.AsyncClient(timeout=25, trust_env=False) as client:
@@ -287,10 +342,13 @@ class DownloaderBot:
                         data = response.json()
                     result = data.get("result")
                     if isinstance(result, dict) and data.get("status") == "success":
+                        self.audit("Track recognized", user)
                         await self.tg.send(chat, f"🎶 Track match\nTitle: {str(result.get('title') or 'Unknown')[:200]}\nArtist: {str(result.get('artist') or 'Unknown')[:200]}")
                     else:
+                        self.audit("No track match", user)
                         await self.tg.send(chat, "No track match found, or recognition service unavailable.")
         except (MediaError, TelegramError, httpx.HTTPError, TimeoutError, ValueError, OSError):
+            self.audit("Audio action failed", user)
             await self.tg.send(chat, "❌ Audio action failed. Try a fresh video link.", self.home_panel())
         finally:
             self.active_users.discard(user)
@@ -305,7 +363,21 @@ class DownloaderBot:
     async def run(self):
         offset = None
         self.running = True
+        audit_task = asyncio.create_task(self.audit_loop()) if self.cfg.logger_id else None
         try:
+            try:
+                me = await self.tg.call("getMe")
+                log.info("Telegram bot authenticated: @%s", me.get("username", "unknown"))
+                self.audit("Bot started")
+                for channel in self.cfg.channels:
+                    try:
+                        member = await self.tg.call("getChatMember", {"chat_id": channel, "user_id": me["id"]})
+                        status = member.get("status")
+                        log.info("Join channel %s: %s", channel, status)
+                    except TelegramError:
+                        log.warning("Join channel %s could not be verified; make bot an admin", channel)
+            except TelegramError as exc:
+                log.warning("Bot startup verification: %s", exc)
             while True:
                 try:
                     updates = await self.tg.call("getUpdates", {"offset": offset, "timeout": 20, "limit": 20,
@@ -323,6 +395,9 @@ class DownloaderBot:
                     await asyncio.sleep(5)
         finally:
             self.running = False
+            if audit_task:
+                audit_task.cancel()
+                await asyncio.gather(audit_task, return_exceptions=True)
             for task in tuple(self.jobs):
                 task.cancel()
             await asyncio.gather(*self.jobs, return_exceptions=True)

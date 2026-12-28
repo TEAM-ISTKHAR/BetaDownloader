@@ -9,6 +9,7 @@ class Config:
     update_channel: str = "@betabot_hub"
     support_channel: str = "@betabot_support"
     owner_id: int = 0
+    logger_id: int = 0
     audd_token: str = ""
     max_mb: int = 45
     worker_count: int = 3
@@ -21,6 +22,7 @@ class Config:
             update_channel=os.getenv("UPDATE_CHANNEL", "@betabot_hub").strip(),
             support_channel=os.getenv("SUPPORT_CHANNEL", "@betabot_support").strip(),
             owner_id=int(os.getenv("OWNER_ID", "0")),
+            logger_id=int(os.getenv("LOGGER_ID", "0")),
             audd_token=os.getenv("AUDD_API_TOKEN", "").strip(),
             max_mb=int(os.getenv("MAX_FILE_MB", "45")),
             worker_count=int(os.getenv("MAX_CONCURRENT_JOBS", "3")),
