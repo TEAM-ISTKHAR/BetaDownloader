@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from beta.bot import DownloaderBot, get_link, is_member
 from beta.config import Config
 from beta.main import create_app
-from beta.media import MediaError, normalize, OpenGraph, pinterest_video, extract_audio, run_process
+from beta.media import MediaError, MediaService, normalize, OpenGraph, pinterest_video, parse_hls, extract_audio, run_process
 from beta.security import check_url, public_ip, SafeProxy
 
 KEY = "local-test-secret-012345678901234"
@@ -75,6 +75,22 @@ class SecurityTests(unittest.TestCase):
 
 
 class MediaTests(unittest.TestCase):
+    def test_public_hls_video_is_preferred_over_photo(self):
+        items = normalize({"formats": [
+            {"ext": "jpg", "url": "https://i.pinimg.com/a.jpg"},
+            {"ext": "mp4", "url": "https://v.pinimg.com/a.m3u8", "protocol": "m3u8_native", "vcodec": "h264", "acodec": "aac"}]}, 1024**2, "pinterest")
+        self.assertEqual(items[0]["type"], "video")
+        self.assertEqual(items[0]["transport"], "hls")
+
+    def test_hls_playlist_security_and_variants(self):
+        base = "https://v.pinimg.com/master.m3u8"
+        result = parse_hls('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",URI="audio.m3u8",DEFAULT=YES\n#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720,AUDIO="a"\nvideo.m3u8\n', base)
+        self.assertEqual(result, {"variant": "https://v.pinimg.com/video.m3u8", "audio": "https://v.pinimg.com/audio.m3u8"})
+        result = parse_hls('#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:2,\na.m4s\n#EXT-X-ENDLIST\n', base)
+        self.assertEqual(result["parts"], ["https://v.pinimg.com/init.mp4", "https://v.pinimg.com/a.m4s"])
+        for body in ['#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key"\na.ts\n#EXT-X-ENDLIST', '#EXTM3U\na.ts', '#EXTM3U\nhttps://127.0.0.1/a.ts\n#EXT-X-ENDLIST']:
+            with self.assertRaises(MediaError):
+                parse_hls(body, base)
     def test_pinterest_direct_video_and_creator(self):
         page = OpenGraph()
         data = {"other": {"id": "222", "videos": {"video_list": {"V": {"url": "https://v.pinimg.com/other.mp4"}}}},
@@ -140,6 +156,32 @@ class APITests(unittest.TestCase):
 
 
 class BotTests(unittest.IsolatedAsyncioTestCase):
+    async def test_group_logger_does_not_disclose_user_id(self):
+        tg = FakeTG()
+        bot = DownloaderBot(Config(api_key=KEY, logger_id=-1001234567890), FakeMedia(), tg)
+        bot.audit("Download requested: pinterest", 1234567)
+        await bot.flush_audit()
+        self.assertEqual(tg.sent[-1][0], -1001234567890)
+        self.assertIn("pinterest", tg.sent[-1][1])
+        self.assertNotIn("1234567", tg.sent[-1][1])
+
+    async def test_hls_remux_with_local_fixture(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            segment = path / "video.ts"
+            target = path / "video.mp4"
+            await run_process("ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=blue:s=160x90:d=1", "-c:v", "libx264", "-f", "mpegts", str(segment))
+            service = MediaService("http://127.0.0.1:9", CFG)
+            async def get(url, **kwargs):
+                if url.endswith(".m3u8"):
+                    return (b"#EXTM3U\n#EXTINF:1,\nvideo.ts\n#EXT-X-ENDLIST\n", url)
+                return segment.read_bytes()
+            service._get = get
+            try:
+                await service.download({"url": "https://v.pinimg.com/video.m3u8", "transport": "hls", "headers": {}, "type": "video"}, target)
+                self.assertGreater(target.stat().st_size, 500)
+            finally:
+                await service.close()
     @staticmethod
     def update(text):
         return {"message": {"chat": {"type": "private", "id": 100}, "from": {"id": 100}, "text": text}}
