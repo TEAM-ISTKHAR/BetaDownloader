@@ -125,6 +125,27 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     def update(text):
         return {"message": {"chat": {"type": "private", "id": 100}, "from": {"id": 100}, "text": text}}
 
+    async def test_owner_dm_activity_metadata(self):
+        tg, media = FakeTG(True), FakeMedia()
+        bot = DownloaderBot(Config(api_key=KEY, owner_id=123, logger_id=123), media, tg)
+        await bot.handle(self.update(URL))
+        await bot.flush_audit()
+        chat, contents, _ = tg.sent[-1]
+        self.assertEqual(chat, 123)
+        self.assertIn("ID: 100", contents)
+        self.assertIn("Download requested: instagram", contents)
+        self.assertIn("Download sent: 1 items", contents)
+        self.assertNotIn(URL, contents)
+        self.assertNotIn(VIDEO["caption"], contents)
+        await bot.handle(self.update("my private text"))
+        await bot.flush_audit()
+        self.assertNotIn("my private text", tg.sent[-1][1])
+
+    async def test_logger_disabled_by_default(self):
+        bot = DownloaderBot(CFG, FakeMedia(), FakeTG())
+        await bot.handle(self.update("/start"))
+        self.assertTrue(bot.audit_queue.empty())
+
     async def test_require_both_channels(self):
         tg, media = FakeTG(False), FakeMedia()
         bot = DownloaderBot(CFG, media, tg)
